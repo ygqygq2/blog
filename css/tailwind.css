@@ -4,6 +4,23 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Always reserve the scrollbar gutter, so showing/hiding the page scrollbar
+   (e.g. theme switch re-rendering comments) does not shift fixed elements
+   like the TOC sidebar or centered content. The TOC has its own scroll
+   container, so it needs the same treatment. */
+html,
+.toc-scrollbar-stable {
+  scrollbar-gutter: stable;
+}
+
+/* Fallback for browsers without scrollbar-gutter support. */
+@supports not (scrollbar-gutter: stable) {
+  html,
+  .toc-scrollbar-stable {
+    overflow-y: scroll;
+  }
+}
+
 @theme {
   --color-primary-50: #fdf2f8;
   --color-primary-100: #fce7f3;

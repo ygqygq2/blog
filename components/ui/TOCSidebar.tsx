@@ -209,7 +209,7 @@ export default function TOCSidebar({ toc }: TOCSidebarProps) {
 
   return (
     <div className="hidden lg:block">
-      <div className="fixed top-[7rem] right-0 max-h-[calc(100vh-9rem)] w-[20rem] overflow-y-auto bg-transparent p-6">
+      <div className="toc-scrollbar-stable fixed top-[7rem] right-0 max-h-[calc(100vh-9rem)] w-[20rem] overflow-y-auto bg-transparent p-6">
         <h3 className="mb-4 border-b border-gray-200 pb-2 text-base font-semibold tracking-wide text-gray-900 uppercase dark:border-gray-800 dark:text-gray-100">
           目录
         </h3>
