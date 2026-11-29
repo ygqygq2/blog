@@ -426,7 +426,210 @@ acl number 4002
 
 > 厂家差异：华为/H3C 的二层 ACL 通常配合流策略使用，也能挂到 `vlan xx` 下的 traffic-filter；思科二层 ACL（MAC ACL）直接挂在物理接口 `mac access-group`。MAC 地址分隔符三家不同：华为/H3C 用连字符（`0100-5e00-0000`），思科用点分（`0100.5e00.0000`）。
 
-## 2.9 常用管理命令速查
+## 2.9 traffic-policy / 流策略（MQC 三段式）完整用法
+
+2.6 节演示了最简的 QoS 打标场景，这里把流策略的完整用法展开。traffic-policy（华为/H3C 称"流策略"，思科称 MQC）是 ACL 最大的配套特性：**ACL 只负责"识别流量"，对流量的"处置动作"全部由流策略完成**。三段式结构：
+
+> 流分类（classifier，if-match 引用 ACL）→ 流行为（behavior，deny / 限速 / 重标记 / 重定向）→ 流策略（policy，绑定分类与行为）→ 应用位置（接口 / VLAN / 全局）
+
+**华为 VRP：**
+
+```bash
+# 1) ACL：识别流量
+acl number 3010
+ rule 5 permit tcp source 192.168.10.0 0.0.0.255 destination 192.168.20.10 0 destination-port eq www
+
+acl number 3011
+ rule 5 permit ip source 192.168.10.0 0.0.0.255 destination 192.168.30.0 0.0.0.255
+
+# 2) 流分类：引用 ACL（operator and/or 决定多个 if-match 的组合关系）
+traffic classifier WEB-DENY operator or
+ if-match acl 3010
+traffic classifier FLOW-LIMIT operator or
+ if-match acl 3011
+
+# 3) 流行为：定义处置动作
+traffic behavior DENY
+ deny
+traffic behavior LIMIT-10M
+ car cir 10000 pir 10000 cbs 2000000 ebs 0 green pass yellow pass red discard
+traffic behavior MARK-AF31
+ remark dscp af31
+
+# 4) 流策略：绑定分类与行为（一个 classifier 只能绑定一个 behavior）
+traffic policy SEC-POLICY
+ classifier WEB-DENY behavior DENY
+ classifier FLOW-LIMIT behavior LIMIT-10M
+
+# 5) 应用：接口入方向
+interface GigabitEthernet0/0/1
+ traffic-policy SEC-POLICY inbound
+
+# 也可应用在 VLAN（部分型号支持全局应用 traffic-policy SEC-POLICY global inbound）
+vlan 20
+ traffic-policy SEC-POLICY inbound
+```
+
+查看与验证：
+
+```bash
+display traffic classifier user-defined
+display traffic behavior user-defined
+display traffic policy user-defined SEC-POLICY
+display traffic policy statistics interface GigabitEthernet0/0/1 inbound   # 命中统计
+```
+
+**H3C Comware：** 结构与华为几乎一致，差异在：流行为的丢弃动作叫 `filter deny`，策略叫 `qos policy`，接口下是 `qos apply policy`，还支持 VLAN 级 `qos vlan-policy`：
+
+```bash
+traffic classifier WEB-DENY
+ if-match acl 3010
+
+traffic behavior DENY
+ filter deny
+traffic behavior LIMIT-10M
+ car cir 10000
+
+qos policy SEC-POLICY
+ classifier WEB-DENY behavior DENY
+ classifier FLOW-LIMIT behavior LIMIT-10M
+
+interface GigabitEthernet0/0/1
+ qos apply policy SEC-POLICY inbound
+```
+
+**思科 IOS：** 用 MQC（class-map / policy-map / service-policy）。注意多数平台上 MQC 没有"直接丢弃"的流行为：要丢弃流量，要么用接口 ACL（见 2.1），要么用 `police` 的 drop 动作（部分交换机平台支持 `drop` 动作）：
+
+```bash
+ip access-list extended WEB-LIMIT
+ permit tcp 192.168.10.0 0.0.0.255 host 192.168.20.10 eq www
+!
+class-map match-all WEB-LIMIT
+ match access-group name WEB-LIMIT
+!
+policy-map SEC-POLICY
+ class WEB-LIMIT
+  police cir 10000000 conform-action transmit exceed-action drop
+!
+interface GigabitEthernet0/0
+ service-policy input SEC-POLICY
+```
+
+> 关键语义：流策略里 ACL 的 deny 仍然是"不匹配"（不被该分类器识别）。流策略**不会**因为 ACL 写了 deny 而丢报文——丢不丢、怎么处置，完全取决于 behavior。
+
+## 2.10 设备本机服务的 ACL 命令族
+
+VTY 只是设备管理面保护的一部分，SSH 服务、SNMP、NTP、Web 管理等都可以独立绑定 ACL，实现管理面整体最小化：
+
+**华为 VRP：**
+
+```bash
+acl number 2001
+ rule 5 permit source 10.1.100.0 0.0.0.255
+
+ssh server acl 2001                       # SSH 服务源限制
+snmp-agent community read public acl 2001 # SNMP 团体字绑定 ACL
+ntp-service access query 2001             # NTP 访问控制
+```
+
+**思科 IOS：**
+
+```bash
+line vty 0 4
+ access-class 10 in                       # SSH/Telnet（VTY 级）
+ip http access-class 10                   # Web 管理
+ip https access-class 10
+snmp-server community public RO 10        # SNMP
+ntp access-group peer 10                  # NTP
+```
+
+**H3C Comware：**
+
+```bash
+ssh server acl 2001
+ip http acl 2001
+ip https acl 2001
+snmp-agent community read public acl 2001
+```
+
+> 命令细节随型号/版本略有差异，配置前用 `?` 或对应版本手册确认。这些都是"匹配"语义：ACL 未放行的来源无法访问对应服务。
+
+## 2.11 其他基于 ACL 的特性命令
+
+**接口 CAR 限速（不建流策略的简化写法）：**
+
+```bash
+# 华为 VRP（S 系列，参数随型号/版本略有差异）
+interface GigabitEthernet0/0/1
+ qos car inbound acl 3011 cir 10000 green pass red discard
+
+# H3C Comware
+interface GigabitEthernet0/0/1
+ qos car inbound acl 3011 cir 10000
+```
+
+思科传统 CAR 命令（rate-limit）在新平台已逐步移除，推荐用 2.9 节的 MQC `police`：
+
+```bash
+interface GigabitEthernet0/0
+ rate-limit input access-group 101 10000000 2000000 4000000 conform-action transmit exceed-action drop
+```
+
+**PBR 策略路由（用 ACL 圈定流量、改下一跳）：**
+
+```bash
+# 华为 VRP
+acl number 3012
+ rule 5 permit ip source 192.168.60.0 0.0.0.255
+
+policy-based-route PBR-60 permit node 10
+ if-match acl 3012
+ apply ip-address next-hop 10.1.1.1
+
+interface GigabitEthernet0/0/1
+ ip policy-based-route PBR-60
+```
+
+```bash
+# 思科 IOS
+route-map PBR permit 10
+ match ip address 110
+ set ip next-hop 10.1.1.1
+!
+interface GigabitEthernet0/0
+ ip policy route-map PBR
+```
+
+```bash
+# H3C Comware（结构与华为一致，apply 命令为 apply next-hop）
+policy-based-route PBR-60 permit node 10
+ if-match acl 3012
+ apply next-hop 10.1.1.1
+
+interface GigabitEthernet0/0/1
+ ip policy-based-route PBR-60
+```
+
+**思科 CoPP（控制平面保护，ACL + MQC 组合）：**
+
+```bash
+ip access-list extended MGMT
+ permit tcp 10.1.100.0 0.0.0.255 any eq 22
+!
+class-map match-all MGMT-CM
+ match access-group name MGMT
+!
+policy-map COPP
+ class MGMT-CM
+  police 512000 conform-action transmit exceed-action drop
+!
+control-plane
+ service-policy input COPP
+```
+
+华为对应能力是 `cpu-defend policy`（结合 ACL 的攻击防范/白名单），H3C 有类似的 CPU 防护机制，此处不展开。
+
+## 2.12 常用管理命令速查
 
 **华为 VRP：**
 
@@ -434,6 +637,9 @@ acl number 4002
 display acl 3001                        # 查看 ACL 配置与命中计数
 display acl all
 display traffic-filter applied-record   # 查看 traffic-filter 应用位置
+display traffic classifier user-defined # 流分类
+display traffic policy user-defined     # 流策略定义
+display traffic policy statistics interface GigabitEthernet0/0/1 inbound  # 流策略命中统计
 ```
 
 **思科 IOS：**
@@ -441,6 +647,7 @@ display traffic-filter applied-record   # 查看 traffic-filter 应用位置
 ```bash
 show access-lists                       # 查看 ACL 与命中计数
 show ip interface GigabitEthernet0/0    # 确认接口应用了哪个 ACL、方向
+show policy-map interface GigabitEthernet0/0   # 查看 MQC 策略命中统计
 ```
 
 **H3C Comware：**
@@ -448,6 +655,7 @@ show ip interface GigabitEthernet0/0    # 确认接口应用了哪个 ACL、方�
 ```bash
 display acl 3001
 display packet-filter interface         # 查看 packet-filter 应用情况
+display qos policy interface            # 查看 qos policy 应用与统计
 ```
 
 三家共同的维护技巧：
@@ -611,6 +819,7 @@ vlan 10
 - ACL 有两种语义：**过滤**（permit/deny 丢放报文）与**匹配**（圈定流量/路由给其他特性用），同一条规则在不同特性下含义不同；
 - 平台默认行为差异（思科隐含 deny、华为/H3C 默认 permit）是"全通/全断"误判的根源，末尾显式兜底最稳妥；
 - 三个厂家的规则逻辑一致，差异集中在：接口过滤命令（traffic-filter / ip access-group / packet-filter）、端口关键字、时间段时间段关键字、路由策略引用方式（route-policy / route-map）、MAC 地址分隔符；
+- ACL 的配套命令族（流策略 traffic-policy/qos policy/MQC、设备本机服务 ACL、CAR、PBR、CoPP 等）都遵循"ACL 识别流量、特性处置流量"的模式：过滤场景 deny=丢弃，匹配场景 deny=不命中；
 - 防御性写法三原则：**条件写全、范围收敛、显式声明**——规则多不是负债，影响范围不明才是负债；
 - 分清三层应用位置（Vlanif）与二层应用位置（vlan xx）；华为交换机还有"智能回退"（GNS3 实验已验证）：Vlanif 下应用 traffic-filter 时，ACL 未指定源或目的（范围过大）会导致实际影响超出预期范围，且不同型号行为可能有差异——**唯一可靠的防线是规则严格按全命令来用**；
 - 配置只是开始，命中计数 + 实际测试才是 ACL 交付的验收标准。
