@@ -728,24 +728,39 @@ acl number 3009
 
 一句话总结：**规则多不是负债，影响范围不明才是负债。** 3.5.5 节的实验结论（智能回退导致影响超出预期范围，且不同型号行为有差异）就是这条原则的最佳反面教材：一条没写全源目的的规则，配上一个看似正确的应用位置，实际影响却完全失控。
 
-## 3.5 经典误用：以为"挂载点"能约束 ACL 的作用范围（VLANIF 场景误套 VLAN）
+## 3.5 经典误用：VLANIF 上应用 ACL 的坑（版本差异 × 作用范围）
 
-这是最容易犯、也最难排查的一类问题，专门展开讲。而且 GNS3 实验的结论（见 3.5.5）比"挂错位置"更颠覆——**华为交换机上，这些挂载点是否构成有效的作用范围边界，与型号/版本有关，不能默认依赖**。
+这是最容易犯、也最难排查的一类问题，专门展开讲。查完华为官方文档后，结论比"挂错位置"更颠覆：**同一条 ACL、同一条应用命令，在不同软件版本、不同型号、甚至不同命令族下，能不能配、能配哪个方向、生效范围都可能完全不同**；再叠加 VRP 缺省开启的"命令行智能回退"，就很容易出现"配置敲进去了、实际作用范围却不是你以为的那个视图"（见 3.5.5 的 GNS3 实验）。完整查证见 3.5.6。
 
-### 3.5.1 两种应用位置的区别
+### 3.5.1 大前提：华为 S 系列交换机的 ACL 不能"直接"应用
 
-在华为/H3C 交换机上，同一个 ACL 可以在两个位置应用，文档上的语义不同：
+华为官方 FAQ《如何在接口上应用 ACL?》第一句就是：
 
-| 应用位置 | 命令示例 | 文档语义 |
+> ACL 无法直接在接口上应用，但可以通过以下两种方式，将 ACL 与业务模块（流策略或简化流策略）绑定起来，再在接口上应用。以下命令行表达方式仅是示意形式，**实际配置方法请参考各版本的命令行格式**。
+
+也就是说，ACL 本身只是"规则表"，必须挂到下面两类业务模块之一：
+
+| 命令族 | 代表命令 | 特点 |
 | --- | --- | --- |
-| VLANIF（三层 SVI） | `interface Vlanif10` 下 `traffic-filter inbound acl 3001`（H3C：`packet-filter`） | 三层转发面，匹配经过该 VLAN 三层接口路由转发的报文 |
-| VLAN（二层） | `vlan 10` 下 `traffic-filter inbound acl 3001` | 二层交换面，匹配该 VLAN 内二层交换的报文（同 VLAN 主机互访、广播/组播等） |
+| MQC 流策略 | `traffic classifier`（`if-match acl`）→ `traffic behavior` → `traffic policy` → `traffic-policy ... inbound/outbound` | 功能最全、动作丰富；VLANIF 上支持与否取决于版本/型号 |
+| 基于 ACL 的简化流策略 | `traffic-filter`、`traffic-secure`、`traffic-limit`、`traffic-remark`、`traffic-redirect`、`traffic-statistic`、`traffic-mirror` | 一条命令搞定，无需建分类/行为/策略；但支持的视图、方向、动作随版本/型号变化更大 |
 
-> 但请注意：**这是"文档语义"，不是"实际效果保证"**。华为不同型号/版本的实际行为存在差异（实验发现存在智能回退机制，见 3.5.3 与 3.5.5），不能默认依赖挂载点来收窄作用范围。
+两类命令族都有各自的命令手册页面（接口视图 / VLAN 视图 / 系统视图 / VLANIF 视图等），**同一条 `traffic-filter` 在不同视图下的命令格式和作用范围都不同**——这正是误配的根源。
+
+四个应用位置及其文档语义：
+
+| 应用位置 | 命令示例 | 文档语义 | 支持情况 |
+| --- | --- | --- | --- |
+| 物理接口 | `interface GE0/0/1` 下 `traffic-filter inbound acl 3001` | 匹配进出该物理口的报文 | 各版本普遍支持 |
+| VLAN 视图 | `vlan 10` 下 `traffic-filter inbound acl 3001` | 匹配该 VLAN 内二层交换的报文（同 VLAN 主机互访、广播/组播等） | 各版本普遍支持 |
+| VLANIF 接口 | `interface Vlanif10` 下 `traffic-policy p1 inbound` | 匹配经过该三层网关路由转发的报文 | **强依赖版本/型号/命令族，见 3.5.6** |
+| 系统视图（全局） | `traffic-filter inbound acl 3001 global`、`traffic-policy p1 global inbound` | 全局生效 | 各版本普遍支持 |
+
+> 注意：以上是"文档语义"，不是"实际效果保证"。生效优先级也随版本变化：旧版文档写的是"接口 > VLAN > 全局"，V600R025 新版 QoS 指南写的是"子接口 > 端口 > VLAN, VLANIF, BD, VBDIF > VPN > 全局"（详见 3.5.6.6）。
 
 ### 3.5.2 典型错误场景
 
-管理员的本意是：VLAN 10 里的主机不允许访问 VLAN 20 的服务器，ACL 应该应用在 **Vlanif10** 上做三层过滤。结果配置时敲错，把 ACL 应用到了 **vlan 10** 下：
+管理员的本意是：VLAN 10 里的主机不允许访问 VLAN 20 的服务器，ACL 应该应用在 **Vlanif10** 上做三层过滤。结果配置时敲错，把 ACL 应用到了 **vlan 10** 下（或者敲到了 Vlanif 下，却被智能回退执行成了全局命令）：
 
 ```bash
 # 错误示范：本想配在 Vlanif10，配到了 vlan 10
@@ -753,15 +768,17 @@ acl number 3001
  rule 5 deny ip source 192.168.10.0 0.0.0.255 destination 192.168.20.0 0.0.0.255
 
 vlan 10
- traffic-filter inbound acl 3001    # ← 误配：这是二层挂载点
+ traffic-filter inbound acl 3001    # ← 误配：这是 VLAN（二层）视图
 ```
+
+按官方 FAQ 的说法，这里的"应用到 vlan 10"其实是把 ACL 绑定到了**简化流策略**上；而"应用到 Vlanif10"在老版本上可能根本不是一条合法命令——不是敲错了位置这么简单，而是**命令族和版本本身就决定了能不能这么用**。
 
 ### 3.5.3 可能产生的影响
 
 三层 ACL（3000-3999）应用到上述位置后，行为因平台/版本而异，常见以下几类影响：
 
 1. **拦截范围被放大**：如果 ACL 里写了 `destination any` 这类宽泛条件，可能把同 VLAN 内部互访也拦掉——按文档语义，三层挂载点上这些流量根本不会经过 Vlanif；
-2. **华为"智能回退"机制（GNS3 实验已验证，最重要）**：在 `interface Vlanif 20` 下执行 `traffic-filter inbound acl xx` 时，如果 ACL 规则**没有指定源或目的地址**（匹配范围过大），实际过滤效果"和没有进入 Vlanif 20 一样"——部分型号上，不管你是在 Vlanif 下还是 vlan xx 下应用，效果都等同于在系统视图直接执行命令，作用范围不受应用上下文约束。也就是说，你以为挂载点帮你把过滤范围限定在了"Vlanif20 的三层流量"，实际上过滤范围是全局的。不同型号/版本在此行为上可能有差异，但都不能默认依赖；
+2. **VRP"命令行智能回退" + VLANIF 不支持该命令（GNS3 实验已验证，且有官方依据，最重要）**：华为官方《命令行智能回退功能》说明——"如果命令行在当前视图下无法匹配成功，系统会自动回退到上一层视图，最多回退到系统视图，如果可以匹配该命令行，则可以直接下发配置"，且**缺省使能**。而官方社区明确答复过 S5700 的 VLANIF 接口不支持 `traffic-filter`。两者叠加：在 Vlanif 20 下敲一条该版本不支持的 `traffic-filter`，命令被自动回退到系统视图/VLAN 视图执行，配置保存成功、不报错，但效果"和没有进入 Vlanif 20 一样"。此时若 ACL 又没写全源目的（范围过大），影响面就是全局的。详见 3.5.6.4；
 3. **三层 ACL 部分字段在特定位置不生效或行为未定义**：部分平台对高级 ACL 中的端口字段、分片字段支持不完整，规则可能"配置成功但不生效"，造成"看着配了、实际没拦"的假安全；
 4. **方向语义错乱**：VLAN 应用位置的 inbound/outbound 是相对 VLAN 的二层入/出，与 Vlanif 的三层入/出覆盖的报文集合不同（VLAN outbound 会匹配到泛洪的未知单播/广播等），排查时容易误判；
 5. **管理平面影响**：宽泛 deny 可能同时匹配上送 CPU 的协议报文（ARP、DHCP 等），影响 VLAN 内地址学习、DHCP 分配——症状是"上网时好时坏"，非常隐蔽。
@@ -771,21 +788,113 @@ vlan 10
 ### 3.5.4 正确做法
 
 - **规则必须严格指定源和目的、写全条件——这是唯一可靠的影响边界**：实验证明（见 3.5.5），不同型号上应用上下文对作用范围的约束存在差异，你不能默认指望"挂载点"帮你收窄影响面，规则本身的精确程度才是真正的防线；
-- 想控制**跨 VLAN（三层互访）**：ACL 优先应用在 **Vlanif** 或源 VLAN 对应的三层接口，或者用流策略（traffic-policy / qos policy）——并假设应用位置不提供范围保证，靠规则条件保证范围；
-- 想控制 **VLAN 内部（二层互访）**：建议用二层 ACL（MAC/VLAN 条件）或经过实验验证过的高级 ACL 行为，先小范围验证再铺开；
-- 配置后务必验证：`display traffic-filter applied-record`（H3C：`display packet-filter`）确认应用位置，并配合命中计数和实际 ping/端口测试确认实际行为——不要相信配置上下文，要相信测试结果。
+- **查版本再配命令**：先 `display version` 确认软件版本和型号，下载**对应版本**的配置指南，确认该型号/版本在 VLANIF 上支持哪个命令族、哪个方向（见 3.5.6）；不要拿 A 系列文档的写法套到 B 系列设备上；
+- 想控制**跨 VLAN（三层互访）**：优先用 MQC 流策略（`traffic-policy`）应用在 Vlanif 或源 VLAN 的三层接口（前提是该型号支持），或者干脆应用在物理接口/VLAN 视图；无论用哪种，都靠规则条件保证范围；
+- 想控制 **VLAN 内部（二层互访）**：在物理接口或 VLAN 视图下应用（同 VLAN 二层流量根本不经过 VLANIF，见 3.5.6.5），建议用二层 ACL（MAC/VLAN 条件）或经过实验验证过的高级 ACL 行为；
+- **批量/自动化下发时建议关闭智能回退**：用户视图下执行 `undo terminal command forward matched upper-view`（缺省为使能），让"在错误视图下敲命令"直接报错，而不是悄悄回退到别的视图生效；
+- 配置后务必验证：`display traffic-filter applied-record` / `display traffic-policy applied-record` 确认命令到底应用到了哪个视图和方向，`display acl` 看命中计数，再配合实际 ping/端口测试——**不要相信配置时的视图，要相信 `display` 的结果**。
 
-### 3.5.5 实验结论（GNS3 已验证）
+### 3.5.5 实验结论（GNS3 已验证，官方文档可印证）
 
 现象：**在 `interface Vlanif 20` 下执行 `traffic-filter inbound acl xx`，当 ACL 没有指定源或目的地址（范围过大）时，实际过滤效果"和没有进入 Vlanif 20 一样"——无论在 Vlanif 下还是 vlan xx 下应用，效果都等同于直接在系统视图执行命令，作用范围不受应用上下文约束。**
 
-需要说明：该行为在华为不同型号/版本上**可能存在差异**（有的型号挂载点可能确实有效），所以不能一概而论地说"华为没有挂载点"，但工程上**不能默认依赖挂载点来收窄范围**。
+这不是玄学，官方机制可以完整解释（见 3.5.6.4）：老 S 系列 VLANIF 视图不支持 `traffic-filter`（官方社区 2014 年 S5700 问答），而 VRP 缺省开启"命令行智能回退"，命令在当前视图匹配不到就自动回退到上层视图（最多系统视图）执行；系统视图下 `traffic-filter` 本身是合法命令（全局应用），于是配置保存成功、范围却是全局的。
+
+需要说明：该行为在华为不同型号/版本上**可能存在差异**——从 V200R012C00/V200R019C10 起，部分新型号已经正式支持在 VLANIF 上配置简化流策略（见 3.5.6.3），此时命令不会再回退。所以不能一概而论，工程上**不能默认依赖挂载点来收窄范围**。
 
 由此得出一条统一的工程结论（无论哪个型号都成立）：
 
 - **规则严格按"全命令"来用**：每条规则必须严格指定源地址和目的地址（精确到网段或主机），应用命令也严格确认位置和方向——不允许出现"只写了源、目的用 any"甚至五元组都不全的规则。型号行为可能有差异，但"条件写全"在任何型号上都是唯一可靠的影响边界。
 
 该结论与 3.4 节防御性写法互相印证：**影响范围不由"配置在哪里"决定，而由"规则写了什么"决定。**
+
+### 3.5.6 官方文档查证：不同版本 / 型号 / 命令族到底怎么用
+
+本节内容来自华为官方支持文档（编号引用 [n] 对应文末"参考资料"，查证时间 2026-11）。华为的配置指南是**按产品系列 + 软件版本分别发布**的，所以"同一个问题，不同文档给出不同答案"是正常的——那不是文档打架，而是设备和版本本来就不一样。
+
+#### 3.5.6.1 老 S 系列（S2700 / S3700 / S5700 / S6700，V200R00x 早期版本）：VLANIF 不支持简化流策略
+
+- 华为官方支持社区 2014 年就有明确问答：**"traffic-filter command is not supported on Interfaces Vlanif on S5700"**，同一帖子里还提到 AC6005 上却支持——同一条命令，不同产品支持情况不同 [11]；
+- 老版《如何在接口上应用 ACL?》（S 系列安全配置指南）写明："从 V200R009 版本开始，只有 S5720EI、S5720HI、S6720EI 和 S6720S-EI 支持在 VLANIF 接口上应用流策略"。也就是说 V200R009 之前，VLANIF 上连 MQC 流策略都不支持 [2]；
+- 结论：老设备/老版本要在 VLANIF 上做过滤，要么升级，要么改用物理接口 / VLAN 视图 / 全局应用。
+
+#### 3.5.6.2 V200R009 起：VLANIF 应用 MQC 流策略有"型号白名单"，方向也随版本变
+
+新版《如何在接口上应用 ACL?》（S300/S500/S2700/S5700/S6700 文档）[1] 写的是：
+
+> 从 V200R009 版本开始，**仅** S5731-H-K、S5731-H、S5731-S、S5731S-H、S5731S-S、S5732-H、S5732-H-K、S6735-S、S6720-EI、S6720S-EI、S6730-H-K、S6730-H、S6730S-H、S6730-S 和 S6730S-S 支持在 VLANIF 接口上应用流策略。
+
+注意 3.5.6.1 与这里的型号清单完全不同——两份 FAQ 对应不同产品分支的软件版本，本身就印证了"必须按自己设备的版本查手册"。此外：
+
+- **方向**：部分版本文档写 `traffic-policy p1 inbound`（"每个 VLANIF 接口的入方向上能且只能应用一个流策略"）；S7700/S9300 等较新文档则写 `traffic-policy p1 { inbound | outbound }`。方向支持同样随版本变化；
+- **生效范围**：官方《配置报文过滤》[6] 明确——VLANIF 对应的 VLAN 不能是 Super-VLAN 或 MUX VLAN；X 系列单板上只对单播报文生效，其它单板对单播及三层组播报文生效；部分新型号（S5731-H、S5732-H、S6730 系列等）只对单播报文生效；VLAN 0 的报文不生效；
+- **动作限制**：包含 `remark vlan-id`、`remark 8021p` 等动作的流策略，不能应用在 VLANIF 接口的入方向；VLANIF 下不支持 VRRP 等叠加业务、不支持目的 MAC 分类、仅支持三层单播流量；
+- **数量限制**：全局、每个接口 / VLAN / VLANIF 的**每个方向能且只能应用一个流策略**。
+
+#### 3.5.6.3 简化流策略（traffic-filter）在 VLANIF 上的版本演进
+
+| 依据文档 | 版本结论 |
+| --- | --- |
+| S9300/S9300X V200R022C00《基于 ACL 的简化流策略配置注意事项》 [4] | "V200R012C00 及后续版本的设备支持在 VLANIF 接口上配置基于 ACL 的简化流策略"；**V200R019C10 之前只能在入方向**，从 V200R019C10 起支持入方向和出方向 |
+| S300/S500/S2700/S5700/S6700 V200R022C00 配置指南-QoS [5] | 同样从 V200R019C10 起支持入/出方向；VLANIF 对应 VLAN 不能是 Super-VLAN 或 MUX VLAN；按型号区分生效报文：S5720-EI/S6720-EI/S6720S-EI 只对单播及三层组播生效，S5720-HI/S5730-HI/S5731 系列等只对单播生效 |
+| 《基于 ACL 的简化流策略简介》（另一产品线文档）[10] | "当前只支持基于接口和全局的简化流策略，基于接口的配置当前支持配置在 GE 口、Eth-Trunk 口和 Vlanif 口，对于报文过滤还支持 VAP 口" |
+
+结论：**"VLANIF 下能不能敲 traffic-filter、能敲哪个方向、对哪类报文生效"在华为没有统一答案**，取决于软件版本 + 产品系列 + 单板型号。这也解释了为什么网上互相矛盾的配置示例那么多——它们大概率都是对的，只是对应不同设备。
+
+#### 3.5.6.4 官方"命令行智能回退"：GNS3 实验现象的官方解释
+
+华为《命令行智能回退功能》（基础配置指南）[3] 原文：
+
+> 每条命令行都有支持的视图……设备支持命令行智能回退功能，即如果命令行在当前视图下无法匹配成功，系统会自动回退到上一层视图，最多回退到系统视图。如果可以匹配该命令行，则可以直接下发配置，从而减少了命令行操作步骤。
+
+- **缺省使能**；关闭：用户视图 `undo terminal command forward matched upper-view`；使能：`terminal command forward matched upper-view`；
+- 补充规则：`undo` 命令不支持智能回退，命令行匹配失败/模糊匹配歧义时不回退；新版本文档措辞为"自动回退到系统视图"或"回退到上一层视图，最多系统视图"。
+
+把这条机制和 3.5.6.1 连起来，实验现象就完全说得通了：
+
+1. 进入 `interface Vlanif 20`，敲 `traffic-filter inbound acl xx`；
+2. 该型号/版本的 **VLANIF 视图并不支持这条命令**（官方社区已确认老 S 系列如此）；
+3. 智能回退生效 → 命令回退到系统视图执行；而系统视图下 `traffic-filter` 本来就是合法命令（可带 `vlan` 参数或 `global`），于是**配置成功保存，且不报任何错**；
+4. 最终效果等同于"没有进入 Vlanif 20，直接在系统视图应用"，作用范围不受 VLANIF 约束；
+5. 若 ACL 又不指定源/目的，全局应用的影响面彻底失控。
+
+官方还给出了简化流策略的生效优先级：旧版《配置基于 ACL 的报文过滤》[7] 写"接口 > VLAN > 全局"；V600R025 新版 QoS 指南[8] 进一步细化为"子接口 > 端口 > VLAN, VLANIF, BD, VBDIF > VPN > 全局"，并可用诊断视图 `display traffic-policy apply-information` 按优先级从高到低查看。
+
+> 工程建议：批量配置或自动化下发前，先关掉智能回退（或至少在配置后用 `display current-configuration` 和 `display traffic-filter applied-record` 确认命令落在哪个视图），否则"敲对了视图"只是错觉。
+
+#### 3.5.6.5 为什么"把 ACL 挂在 VLANIF 上等于白配"（转发面原理，与版本无关）
+
+这是转发路径问题，不是版本问题：**同 VLAN 内主机互访属于二层转发**，交换机查 MAC 表后直接从对应端口转发出去，报文根本不经过 VLANIF 的三层转发逻辑。VLANIF 上挂的策略只对跨 VLAN 的路由转发流量（以及部分上送本机的流量）生效。
+
+所以：
+
+- 想做 **VLAN 内隔离**：控制点必须在物理接口或 VLAN 视图（并注意 hybrid/trunk 接口的 in/out 方向），挂在 VLANIF 上大概率白配；
+- 想做 **跨 VLAN 互访控制**：才可以考虑 VLANIF，但要先按 3.5.6.2 / 3.5.6.3 确认版本支持；
+- 现场文章把这列为高频坑："如果你在一个 VLANIF 下写了 traffic-filter inbound acl xxx，大概率是没有任何效果的"，排查时 `display acl 3001` 的命中计数是最直接的证据 [12]。
+
+#### 3.5.6.6 其他随版本变化的坑（官方限制摘录）
+
+| 限制 | 官方说明 |
+| --- | --- |
+| 简化流策略的 deny 语义 | 配置 `traffic-limit` / `traffic-redirect` / `traffic-remark` / `traffic-statistic` / `traffic-mirror` 时，**无论报文命中 ACL 的 permit 还是 deny 规则，都会执行该简化流策略的动作**；想真正过滤掉命中 deny 的报文，必须同时配置 `traffic-filter` 或 `traffic-secure` [4] |
+| MQC 与简化流策略冲突 | 匹配同一个 ACL 的 MQC 流策略和简化流策略应用到同一对象时，**基于 ACL 的简化流策略优先生效** [13] |
+| 管理面上送 CPU 的报文 | S 系列默认使能 CPCAR，**CPCAR 优先级高于流策略**，用流策略丢不掉上送 CPU 的报文；限制访问设备自身应改用本机防攻击（cpu-defend）过滤器或 VTY/服务级 ACL（见 2.10）[9] |
+| QoS group 互斥（V600R025 新系列） | BD 视图配了 `traffic-filter` 后，对应 VBDIF 下不能再配相同方向的 `traffic-filter`；qos group 成员为 vlan/vbdif 时也有对应互斥限制 [8] |
+| VLAN 视图流策略 | 对 VLAN 0 的报文不生效；新系列不支持匹配包含 VLAN ID 的流分类；走三层子接口的流量无法命中 VLAN 视图的流策略 [13] |
+| VLAN 与 VLANIF 互斥 | "VLAN 下配置的 MQC 流策略或基于 ACL 的简化流策略，与对应的 VLANIF 接口下的 MQC 流策略或简化流策略互斥"；CE 系列简化流策略视图优先级为"二层/三层子接口 > 物理接口 > VLAN/VLANIF > 系统视图"，高优先级视图配置了含重定向或 Deny 动作的策略时，低优先级视图的同报文策略不生效 [13] |
+| ACL 资源 | 流策略因 ACL 资源不足应用失败时，设备不会总是给出明确提示；官方建议删除应用失败的配置，否则重启后其他业务配置可能恢复失败；可用 `display traffic-policy applied-record` 查应用状态 |
+| 优先级排查 | 诊断视图 `display traffic-policy apply-information` 按生效优先级从高到低排列；`display traffic-policy applied-record` 确认应用的视图与方向 |
+
+#### 3.5.6.7 落地检查清单
+
+1. `display version` 确认**型号 + 软件版本 + 单板型号**，下载对应版本的配置指南；
+2. 在目标视图用 `?` 确认命令是否存在、支持哪几个方向；不确定就先关掉智能回退；
+3. 先分清需求：**同 VLAN 二层互访**（→ 物理口/VLAN 视图）还是**跨 VLAN 三层互访**（→ VLANIF，且需版本支持）；
+4. 按 3.5.6.2 / 3.5.6.3 选对命令族（MQC 还是简化流策略）、方向、以及是否受 Super-VLAN/MUX VLAN 等限制；
+5. 规则严格写全源地址与目的地址（3.4 节），末尾显式兜底；
+6. 配完用 `display traffic-filter applied-record` / `display traffic-policy applied-record` 确认视图和方向，`display acl` 看命中计数；
+7. 实际 ping / 端口测试验证，必要时用 `display traffic-policy apply-information` 排查更高优先级策略；
+8. 变更窗口操作、保留 console 或带外通道，避免把自己锁在外面。
 
 ## 3.6 其他高频踩坑清单
 
@@ -823,3 +932,20 @@ vlan 10
 - 防御性写法三原则：**条件写全、范围收敛、显式声明**——规则多不是负债，影响范围不明才是负债；
 - 分清三层应用位置（Vlanif）与二层应用位置（vlan xx）；华为交换机还有"智能回退"（GNS3 实验已验证）：Vlanif 下应用 traffic-filter 时，ACL 未指定源或目的（范围过大）会导致实际影响超出预期范围，且不同型号行为可能有差异——**唯一可靠的防线是规则严格按全命令来用**；
 - 配置只是开始，命中计数 + 实际测试才是 ACL 交付的验收标准。
+
+## 参考资料
+
+[1] 华为 FAQ《如何在接口上应用 ACL?》（S300/S500/S2700/S5700/S6700，VLANIF 应用流策略的型号白名单）：https://support.huawei.cn/enterprise/zh/doc/EDOC1100277017/503d45f9
+[2] 华为 FAQ《如何在接口上应用 ACL?》（老 S 系列安全配置指南，V200R009 型号清单）：https://support.huawei.com/enterprise/zh/doc/EDOC1000141410/1b7411f3
+[3] 华为《命令行智能回退功能》：https://support.huawei.com/enterprise/zh/doc/EDOC1100366642/bc1ad686
+[4] 华为《基于 ACL 的简化流策略配置注意事项》（S9300/S9300X V200R022C00，VLANIF 支持版本/方向、deny 语义）：https://support.huawei.cn/enterprise/zh/doc/EDOC1100276788/7bf12ed9
+[5] 华为《基于 ACL 的简化流策略配置注意事项》（S300/S500/S2700/S5700/S6700 V200R022C00，按型号区分生效报文）：https://support.huawei.cn/enterprise/zh/doc/EDOC1100277029/7bf12ed9
+[6] 华为《配置报文过滤》（VLANIF 应用流策略的方向、生效范围、动作限制）：https://support.huawei.cn/enterprise/zh/doc/EDOC1100459476/830e0b75
+[7] 华为《配置基于 ACL 的报文过滤》（简化流策略生效优先级 接口 > VLAN > 全局）：https://support.huawei.com/enterprise/zh/doc/EDOC1100389699/e1fe17ab
+[8] 华为《S5700, S6700 V600R025C10 配置指南-QoS》（新版生效优先级与 QoS group 互斥限制）：https://support.huawei.cn/enterprise/zh/doc/EDOC1100559971/7b4f6521
+[9] 华为《为什么 S5700 无法通过流策略限制用户访问》（CPCAR 优先级高于流策略）：https://support.huawei.com/enterprise/zh/doc/EDOC1100288459/ba30f7f3
+[10] 华为《基于 ACL 的简化流策略简介》（简化流策略仅支持接口与全局，接口含 GE/Eth-Trunk/Vlanif/VAP）：https://support.huawei.com/enterprise/zh/doc/EDOC1100558028/c579c21c
+[11] 华为支持社区问答 "traffic-filter command is not supported on Interfaces Vlanif on S5700"：https://support.huawei.com/huaweiconnect/enterprise/thread-297141-1-1.html
+[12] 《华为数通同网段互访 ACL 不生效？Hybrid 接口 + traffic-filter 正确配置指南》（"挂在 VLANIF 等于白配"）：http://www.wmrh.cn/news/216743
+[13] 华为《基于 ACL 的简化流策略配置注意事项》（VLAN 与 VLANIF 互斥、MQC 与简化流策略优先级、视图生效优先级）：https://support.huawei.cn/enterprise/zh/doc/EDOC1100352714/c03757a6
+[14] 华为《检查流策略是否应用到正确的视图和方向》（`display traffic-policy applied-record` 排查）：https://info.support.huawei.com/network/ptmngsys/Web/tsrev_ce/en/content/ce/22_edesk_dc_mqc_invalid/edesk_dc_mqc_invalid_edesk003.html
