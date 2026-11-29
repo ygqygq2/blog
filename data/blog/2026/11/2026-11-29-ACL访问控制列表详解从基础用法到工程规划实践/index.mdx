@@ -1,0 +1,616 @@
+---
+title: ACL 访问控制列表详解：从基础用法到工程规划实践
+tags: [network, acl, huawei, cisco, h3c, security, gns3]
+categories: ['network']
+author: Chinge Yang
+date: 2026-11-29 20:00:00
+---
+
+[TOC]
+
+# 1. 什么是 ACL
+
+ACL（Access Control List，访问控制列表）是网络设备上最基础也最常用的流量控制技术。它本质上是一条**规则列表**，每条规则描述一个"匹配条件 + 动作（permit / deny）"，设备按照顺序逐条匹配报文，命中即执行对应动作并停止匹配。
+
+ACL 的核心价值有两类用途：
+
+- **过滤用途**：直接对报文进行放行或丢弃（如接口/vlanif 下的 traffic-filter、ip access-group）；
+- **匹配用途**：不丢弃报文，只是"圈定"一类流量/路由，交给其他特性使用（如 route-policy、traffic classifier、NAT、QoS 策略）。
+
+理解这两个用途非常重要——很多 ACL 的"诡异现象"都源于混淆了这两类用途。
+
+## 1.1 ACL 的基本工作逻辑
+
+各厂商行为逻辑基本一致，差异点在末尾标注：
+
+1. 报文到达应用了 ACL 的位置后，从规则号最小（最先配置）的规则开始逐条匹配；
+2. 一旦命中某条规则，立即执行该规则的 permit / deny，**不再继续匹配后面的规则**；
+3. 所有规则都没命中时，执行**默认动作**：
+   - **思科**：ACL 末尾隐含 `deny any`，未匹配即丢弃；
+   - **华为 VRP**：ACL 本身默认放行未匹配流量（traffic-filter 场景下未命中即转发）；
+   - **H3C Comware**：与华为一致，ACL 默认放行未匹配流量。
+
+> 默认动作差异是 ACL 出错的头号来源：思科 ACL 忘写 `permit ip any any` 会全断；华为/H3C 写了一堆 deny 却没写 permit 兜底，可能出现"以为拦了其实没拦"。后文第 3 章会展开。
+
+## 1.2 通配符（Wildcard Mask）
+
+ACL 匹配 IP 时使用的是**反掩码（通配符）**，不是子网掩码，三家完全一致：
+
+- `0.0.0.0` 表示必须精确匹配这一个 IP（等价 `host` 关键字）；
+- `0.0.0.255` 表示前 24 位精确、后 8 位随意——匹配一个 C 段；
+- `255.255.255.0` 表示前 24 位随意、后 8 位必须精确——匹配"主机号"；
+- `255.255.255.255`（即 `any`）表示完全随意。
+
+举例：
+
+```bash
+# 匹配 192.168.1.0/24 整个网段
+rule 5 permit source 192.168.1.0 0.0.0.255
+
+# 匹配 192.168.1.1 这一台主机（host 关键字等价于 0.0.0.0）
+rule 5 permit source host 192.168.1.1
+rule 5 permit source 192.168.1.1 0.0.0.0
+```
+
+## 1.3 ACL 的分类
+
+华为与 H3C 采用同一套编号体系，思科是另一套：
+
+| 编号范围 | 类型 | 能匹配的内容 | 对应思科 |
+| --- | --- | --- | --- |
+| 2000-2999 | 基本 ACL | 仅源 IP | 标准 ACL（1-99、1300-1999） |
+| 3000-3999 | 高级 ACL | 五元组：源/目的 IP、协议、端口、优先级、分片、生效时间等 | 扩展 ACL（100-199、2000-2699） |
+| 4000-4999 | 二层 ACL | 源/目的 MAC、以太帧类型、VLAN ID、802.1p | MAC 扩展 ACL |
+| 5000-5999 | 用户自定义 ACL | 报文偏移量自定义匹配 | — |
+| 6000-6999 | 用户 ACL | 用户组 + 五元组 | — |
+
+# 2. 各种 ACL 用法举例
+
+本章每个场景先给出**需求与规则思路**，命令按厂家分别列出：**华为 VRP、思科 IOS、H3C Comware**。写法均为普通常规写法，不做花哨技巧。
+
+## 2.1 场景一：基础流量过滤（接口方向控制）
+
+需求：禁止内网 192.168.10.0/24 访问 172.16.20.0/24，其他流量正常放行。
+
+规则思路：一条 deny 拦住目标流量；思科需再补一条 permit 兜底（隐含 deny any），华为/H3C 未命中默认放行，可按需补一条显式 permit。
+
+**华为 VRP：**
+
+```bash
+acl number 3001
+ rule 5 deny ip source 192.168.10.0 0.0.0.255 destination 172.16.20.0 0.0.0.255
+ rule 10 permit ip
+
+interface GigabitEthernet0/0/0
+ traffic-filter outbound acl 3001
+```
+
+**思科 IOS：**
+
+```bash
+ip access-list extended BLOCK-TO-20
+ deny ip 192.168.10.0 0.0.0.255 172.16.20.0 0.0.0.255
+ permit ip any any
+!
+interface GigabitEthernet0/0
+ ip access-group BLOCK-TO-20 out
+```
+
+**H3C Comware：**
+
+```bash
+acl number 3001
+ rule 5 deny ip source 192.168.10.0 0.0.0.255 destination 172.16.20.0 0.0.0.255
+ rule 10 permit ip
+
+interface GigabitEthernet0/0/0
+ packet-filter outbound acl 3001
+```
+
+> 厂家差异：接口过滤命令不同——华为 `traffic-filter`、思科 `ip access-group`、H3C `packet-filter`。华为/H3C 也可以直接用数字 ACL，思科推荐命名 ACL。
+
+## 2.2 场景二：保护设备自身（限制远程登录来源）
+
+需求：只允许运维网段 10.1.100.0/24 登录设备（SSH/Telnet）。
+
+规则思路：基本/标准 ACL 只放行运维网段（思科隐含 deny，其余来源自动拒绝；华为/H3C 建议补一条显式 deny 或依赖 VTY 场景的默认拒绝行为），挂在 VTY 线路下。
+
+**华为 VRP：**
+
+```bash
+acl number 2001
+ rule 5 permit source 10.1.100.0 0.0.0.255
+ rule 10 deny
+
+user-interface vty 0 4
+ acl 2001 inbound
+```
+
+**思科 IOS：**
+
+```bash
+access-list 10 permit 10.1.100.0 0.0.0.255
+!
+line vty 0 4
+ access-class 10 in
+```
+
+**H3C Comware：**
+
+```bash
+acl number 2001
+ rule 5 permit source 10.1.100.0 0.0.0.255
+
+user-interface vty 0 4
+ acl 2001 inbound
+```
+
+> 厂家差异：思科 VTY 下用的是 `access-class`（而不是 access-group）；华为/H3C 都是 `acl xx inbound`。这类 ACL 拦截的是**去往设备本机**的会话，与转发面过滤无关。
+
+## 2.3 场景三：基于协议和端口的精细过滤
+
+需求：服务器 192.168.30.10 对客户端网段 192.168.30.0/24 只开放 Web（TCP 80/443）和 DNS（UDP 53），拒绝 FTP。
+
+规则思路：逐条写出"协议 + 端口"的精确规则，不写 `deny ip` 这种宽泛条件。
+
+**华为 VRP：**
+
+```bash
+acl number 3002
+ rule 5 permit tcp source 192.168.30.0 0.0.0.255 destination 192.168.30.10 0 destination-port eq www
+ rule 10 permit tcp source 192.168.30.0 0.0.0.255 destination 192.168.30.10 0 destination-port eq 443
+ rule 15 permit udp source 192.168.30.0 0.0.0.255 destination 192.168.30.10 0 destination-port eq dns
+ rule 20 deny tcp source 192.168.30.0 0.0.0.255 destination 192.168.30.10 0 destination-port eq ftp
+```
+
+**思科 IOS：**
+
+```bash
+ip access-list extended SERVER-POLICY
+ permit tcp 192.168.30.0 0.0.0.255 host 192.168.30.10 eq www
+ permit tcp 192.168.30.0 0.0.0.255 host 192.168.30.10 eq 443
+ permit udp 192.168.30.0 0.0.0.255 host 192.168.30.10 eq domain
+ deny tcp 192.168.30.0 0.0.0.255 host 192.168.30.10 eq ftp
+ permit ip any any
+```
+
+**H3C Comware：**
+
+```bash
+acl number 3002
+ rule 5 permit tcp source 192.168.30.0 0.0.0.255 destination 192.168.30.10 0 destination-port eq www
+ rule 10 permit tcp source 192.168.30.0 0.0.0.255 destination 192.168.30.10 0 destination-port eq 443
+ rule 15 permit udp source 192.168.30.0 0.0.0.255 destination 192.168.30.10 0 destination-port eq dns
+ rule 20 deny tcp source 192.168.30.0 0.0.0.255 destination 192.168.30.10 0 destination-port eq ftp
+```
+
+> 厂家差异：
+> - 端口关键字：华为/H3C 用 `eq www`、`eq dns`；思科用 `eq www`、`eq domain`（DNS）；
+> - 单主机写法：华为/H3C 可写 `destination x.x.x.x 0`，思科常用 `host x.x.x.x`（华为/H3C 也支持 `host`）；
+> - 端口范围匹配三家都支持 `range 起始 结束`（华为/H3C 写 `destination-port range 1000 2000`，思科写 `range 1000 2000`）。
+
+## 2.4 场景四：基于时间段的控制
+
+需求：工作时间段（周一至周五 08:00-18:00）禁止员工网段 192.168.40.0/24 上网，其余时间放行。
+
+规则思路：先定义时间段，再在 ACL 规则上引用；三家思路一致，命令差异不大。
+
+**华为 VRP：**
+
+```bash
+time-range worktime 08:00 to 18:00 working-day
+
+acl number 3003
+ rule 5 deny ip source 192.168.40.0 0.0.0.255 destination any time-range worktime
+```
+
+**思科 IOS：**
+
+```bash
+time-range WORKTIME
+ periodic weekdays 08:00 to 18:00
+!
+ip access-list extended TIME-POLICY
+ deny ip 192.168.40.0 0.0.0.255 any time-range WORKTIME
+ permit ip any any
+```
+
+**H3C Comware：**
+
+```bash
+time-range worktime 08:00 to 18:00 working-day
+
+acl number 3003
+ rule 5 deny ip source 192.168.40.0 0.0.0.255 destination any time-range worktime
+```
+
+> 厂家差异：华为/H3C 的 `working-day` 对应思科的 `weekdays`；绝对时间区间华为/H3C 用 `absolute-range`/`from ... to ...`，思科用 `absolute start ... end ...`。
+
+## 2.5 场景五：ACL 在路由策略中匹配路由
+
+需求：OSPF 引入静态路由时，只允许引入 10.1.1.0/24 与 10.1.2.0/24，并给它们设置开销值 100。
+
+规则思路：用基本 ACL 圈定路由前缀（注意在路由策略场景中 ACL 掩码按精确前缀写），再在路由策略中引用。**deny 在这里是"不匹配"，不是丢弃**。
+
+**华为 VRP：**
+
+```bash
+acl number 2002
+ rule 5 permit source 10.1.1.0 0.0.0.255
+ rule 10 permit source 10.1.2.0 0.0.0.255
+
+route-policy EXPORT-OSPF permit node 10
+ if-match acl 2002
+ apply cost 100
+route-policy EXPORT-OSPF deny node 20
+
+ospf 1
+ import-route static route-policy EXPORT-OSPF
+```
+
+**思科 IOS：**
+
+```bash
+access-list 20 permit 10.1.1.0 0.0.0.255
+access-list 20 permit 10.1.2.0 0.0.0.255
+!
+route-map EXPORT-OSPF permit 10
+ match ip address 20
+ set metric 100
+route-map EXPORT-OSPF deny 20
+!
+router ospf 1
+ redistribute static subnets route-map EXPORT-OSPF
+```
+
+**H3C Comware：**
+
+```bash
+acl number 2002
+ rule 5 permit source 10.1.1.0 0.0.0.255
+ rule 10 permit source 10.1.2.0 0.0.0.255
+
+route-policy EXPORT-OSPF permit node 10
+ if-match acl 2002
+ apply cost 100
+
+ospf 1
+ import-route static route-policy EXPORT-OSPF
+```
+
+> 厂家差异：华为/H3C 是 `route-policy ... if-match acl`，思科是 `route-map ... match ip address`。思科中 match 一个标准 ACL 即匹配其网络地址；也可用前缀列表（`ip prefix-list` + `match ip address prefix-list`）做更精确的前缀匹配，华为/H3C 对应 `ip prefix-list` + `if-match ip-prefix`。
+
+## 2.6 场景六：ACL 配合 QoS（流分类/流行为/流策略）
+
+需求：识别语音流量（SIP 5060 + RTP 端口范围），在出接口打上 EF 标记。
+
+规则思路：ACL 只负责"认流量"，三家都是"分类器引用 ACL → 行为动作 → 策略绑定接口"的三段式。
+
+**华为 VRP：**
+
+```bash
+acl number 3004
+ rule 5 permit udp source 192.168.50.0 0.0.0.255 destination-port eq 5060
+ rule 10 permit udp source 192.168.50.0 0.0.0.255 destination-port range 16384 32767
+
+traffic classifier VOICE
+ if-match acl 3004
+
+traffic behavior MARK-EF
+ remark dscp ef
+
+traffic policy QOS-VOICE
+ classifier VOICE behavior MARK-EF
+
+interface GigabitEthernet0/0/1
+ traffic-policy QOS-VOICE inbound
+```
+
+**思科 IOS：**
+
+```bash
+ip access-list extended VOICE-ACL
+ permit udp 192.168.50.0 0.0.0.255 any eq 5060
+ permit udp 192.168.50.0 0.0.0.255 any range 16384 32767
+!
+class-map match-all VOICE
+ match access-group name VOICE-ACL
+!
+policy-map QOS-VOICE
+ class VOICE
+  set dscp ef
+!
+interface GigabitEthernet0/0/1
+ service-policy input QOS-VOICE
+```
+
+**H3C Comware：**
+
+```bash
+acl number 3004
+ rule 5 permit udp source 192.168.50.0 0.0.0.255 destination-port eq 5060
+ rule 10 permit udp source 192.168.50.0 0.0.0.255 destination-port range 16384 32767
+
+traffic classifier VOICE
+ if-match acl 3004
+
+traffic behavior MARK-EF
+ remark dscp ef
+
+qos policy QOS-VOICE
+ classifier VOICE behavior MARK-EF
+
+interface GigabitEthernet0/0/1
+ qos apply policy QOS-VOICE inbound
+```
+
+> 厂家差异：华为与 H3C 三段式结构几乎相同（区别在 `traffic policy`/`qos policy` 与接口下 `traffic-policy`/`qos apply policy`）；思科用 `class-map`/`policy-map`/`service-policy`。QoS 场景中 ACL 的 deny 仅表示"不被该分类器识别"，报文照常转发。
+
+## 2.7 场景七：NAT 中使用 ACL
+
+需求：内网 192.168.60.0/24 通过出口接口地址做 NAT 上网。
+
+规则思路：用基本/标准 ACL 定义"哪些源地址需要 NAT"（**只需 permit 内网段，不要写 permit any**）。
+
+**思科 IOS：**
+
+```bash
+access-list 100 permit ip 192.168.60.0 0.0.0.255 any
+!
+interface GigabitEthernet0/0
+ ip nat inside
+interface GigabitEthernet0/1
+ ip nat outside
+!
+ip nat inside source list 100 interface GigabitEthernet0/1 overload
+```
+
+**华为 VRP：**
+
+```bash
+acl number 2003
+ rule 5 permit source 192.168.60.0 0.0.0.255
+
+interface GigabitEthernet0/0/0
+ nat outbound 2003
+```
+
+**H3C Comware：**
+
+```bash
+acl number 2003
+ rule 5 permit source 192.168.60.0 0.0.0.255
+
+interface GigabitEthernet0/0/0
+ nat outbound 2003
+```
+
+> 厂家差异：思科需要显式区分 inside/outside 接口；华为/H3C 直接在出接口 `nat outbound`。华为/H3C 新版本也支持 NAT 策略（`nat policy`）方式，思路相同。
+
+## 2.8 场景八：二层 ACL（基于 MAC / VLAN 匹配）
+
+需求：在二层交换面上阻断某个 VLAN 内去往特定组播 MAC 的流量，或基于 VLAN ID 识别流量做策略引流。
+
+**华为 VRP：**
+
+```bash
+# 基于 VLAN ID 匹配（常配合流分类使用）
+acl number 4001
+ rule 5 permit vlan-id 100
+
+# 基于目的 MAC 匹配
+acl number 4002
+ rule 5 deny destination-mac 0100-5e00-0000 0000-00ff-ffff
+```
+
+**思科 IOS（Catalyst）：**
+
+```bash
+mac access-list extended BLOCK-MCAST
+ deny any 0100.5e00.0000 0000.00ff.ffff
+ permit any any
+!
+interface GigabitEthernet0/1
+ mac access-group BLOCK-MCAST in
+```
+
+**H3C Comware：**
+
+```bash
+acl number 4001
+ rule 5 permit vlan-id 100
+
+acl number 4002
+ rule 5 deny destination-mac 0100-5e00-0000 0000-00ff-ffff
+```
+
+> 厂家差异：华为/H3C 的二层 ACL 通常配合流策略使用，也能挂到 `vlan xx` 下的 traffic-filter；思科二层 ACL（MAC ACL）直接挂在物理接口 `mac access-group`。MAC 地址分隔符三家不同：华为/H3C 用连字符（`0100-5e00-0000`），思科用点分（`0100.5e00.0000`）。
+
+## 2.9 常用管理命令速查
+
+**华为 VRP：**
+
+```bash
+display acl 3001                        # 查看 ACL 配置与命中计数
+display acl all
+display traffic-filter applied-record   # 查看 traffic-filter 应用位置
+```
+
+**思科 IOS：**
+
+```bash
+show access-lists                       # 查看 ACL 与命中计数
+show ip interface GigabitEthernet0/0    # 确认接口应用了哪个 ACL、方向
+```
+
+**H3C Comware：**
+
+```bash
+display acl 3001
+display packet-filter interface         # 查看 packet-filter 应用情况
+```
+
+三家共同的维护技巧：
+
+- 规则按编号从小到大匹配，默认步长 5（华为/H3C），思科命名 ACL 也支持序号插入，方便在中间插规则；
+- 删除单条规则：华为/H3C `undo rule 5`，思科命名 ACL 下 `no 5`；
+- 华为/H3C 可用 `step 10` 重排规则步长，避免规则之间无法插入。
+
+# 3. 常见问题与规划方向
+
+这一章是本文的重点——命令语法看手册就能学会，但**怎么规划 ACL、怎么避免踩坑**才是实际工程中最值钱的经验。
+
+## 3.1 隐含规则与"全通/全断"陷阱
+
+- **思科**：ACL 末尾**隐含 deny any**。写 ACL 忘记 `permit ip any any`，应用后立即全断，且 show run 里看不到这条隐含规则，排查时会怀疑人生。
+- **华为/H3C**：ACL 未命中的流量默认**放行**。写了一堆 deny 却忘了在合适位置 permit，可能"什么都没拦住"；反过来在 QoS/route-policy 场景下又要把 deny 理解成"不匹配"。
+
+**规划原则**：写 ACL 时先明确三个问题的答案——这个 ACL 用在哪里？未命中流量期望什么动作？调用方是什么特性？三个答案决定你的 ACL 末尾该不该补一条兜底规则。
+
+## 3.2 匹配顺序问题
+
+1. ACL 按 rule 编号从小到大匹配，先命中先生效；
+2. 默认步长 5，方便中间插入；但如果规则是 `undo acl` 后一条条重敲的，编号紧挨着，后续无法插入，只能重排；
+3. 通配范围大的规则写在前面会"吃掉"后面的精确规则。典型错误：
+
+```bash
+rule 5 deny ip source 192.168.0.0 0.0.255.255   # 大范围 deny
+rule 10 permit ip source 192.168.10.55 0.0.0.0  # 永远匹配不到，失效
+```
+
+**规划原则**：精确规则在前，宽泛规则在后；deny 大范围之前先逐条放行例外。
+
+## 3.3 方向问题：inbound 还是 outbound
+
+- inbound：报文进入设备接口时匹配，此时目的地址可能还是"最终目的地"（三层转发场景）；
+- outbound：报文即将离开设备接口时匹配，此时五元组已经稳定，语义最直观。
+
+规划建议：**过滤类 ACL 优先应用在离源最近的入方向**（尽早丢弃，节省链路带宽），但配置语义上 outbound 更不易出错。管理面（VTY、SNMP、NTP）只影响设备本机，与接口方向无关。
+
+## 3.4 防御性写法：宁可多写条件，不用大范围写法
+
+这是本文最想强调的工程习惯。ACL 的危害往往不来自"写错的规则"，而来自"范围比预期大的规则"。所谓防御性写法，核心是三条：
+
+**1. 五元组写全，不偷懒**
+
+想拦 A 网段访问 B 服务器的 3389 端口，不要写 `deny ip source A destination B`——这条把 A 到 B 的所有协议全拦了，后续排障时 B 上其他服务突然不通，没人会想到是这条"顺手写的宽规则"。应该写成：
+
+```bash
+# 防御性写法：条件写全，影响范围最小化
+rule 5 deny tcp source 192.168.10.0 0.0.0.255 destination 192.168.20.10 0 destination-port eq 3389
+```
+
+代价是规则条数变多，但换来的是：每条规则的影响边界清晰可审计，出问题时命中计数能直接指认元凶。
+
+**2. 目的地址尽量精确到主机或网段，少用 any**
+
+`destination any` 意味着这条规则的效力覆盖全网所有目的地，一旦条件写错（比如源写宽了），故障域是全局的。只有在明确表达"禁止去往任何地方"的语义时才用 any。
+
+**3. deny 之后必有显式 permit 兜底（思科），华为/H3C 则显式声明放行范围**
+
+不要依赖平台默认行为。末尾显式写一条明确的 permit，即使平台升级、特性变化，行为也不漂移。注释同步写清这条 ACL 的用途和负责人：
+
+```bash
+acl number 3009
+ description == 2026-11 安全基线: 禁止管理网段之外的SSH/Telnet到设备, owner: chinge ==
+ rule 5 permit tcp source 10.1.100.0 0.0.0.255 destination 10.255.0.0 0.0.255.255 destination-port eq ssh
+ rule 10 deny tcp destination 10.255.0.0 0.0.255.255 destination-port eq ssh
+ rule 15 deny tcp destination 10.255.0.0 0.0.255.255 destination-port eq telnet
+```
+
+一句话总结：**规则多不是负债，影响范围不明才是负债。** 3.5.5 节的实验结论（智能回退导致影响超出预期范围，且不同型号行为有差异）就是这条原则的最佳反面教材：一条没写全源目的的规则，配上一个看似正确的应用位置，实际影响却完全失控。
+
+## 3.5 经典误用：以为"挂载点"能约束 ACL 的作用范围（VLANIF 场景误套 VLAN）
+
+这是最容易犯、也最难排查的一类问题，专门展开讲。而且 GNS3 实验的结论（见 3.5.5）比"挂错位置"更颠覆——**华为交换机上，这些挂载点是否构成有效的作用范围边界，与型号/版本有关，不能默认依赖**。
+
+### 3.5.1 两种应用位置的区别
+
+在华为/H3C 交换机上，同一个 ACL 可以在两个位置应用，文档上的语义不同：
+
+| 应用位置 | 命令示例 | 文档语义 |
+| --- | --- | --- |
+| VLANIF（三层 SVI） | `interface Vlanif10` 下 `traffic-filter inbound acl 3001`（H3C：`packet-filter`） | 三层转发面，匹配经过该 VLAN 三层接口路由转发的报文 |
+| VLAN（二层） | `vlan 10` 下 `traffic-filter inbound acl 3001` | 二层交换面，匹配该 VLAN 内二层交换的报文（同 VLAN 主机互访、广播/组播等） |
+
+> 但请注意：**这是"文档语义"，不是"实际效果保证"**。华为不同型号/版本的实际行为存在差异（实验发现存在智能回退机制，见 3.5.3 与 3.5.5），不能默认依赖挂载点来收窄作用范围。
+
+### 3.5.2 典型错误场景
+
+管理员的本意是：VLAN 10 里的主机不允许访问 VLAN 20 的服务器，ACL 应该应用在 **Vlanif10** 上做三层过滤。结果配置时敲错，把 ACL 应用到了 **vlan 10** 下：
+
+```bash
+# 错误示范：本想配在 Vlanif10，配到了 vlan 10
+acl number 3001
+ rule 5 deny ip source 192.168.10.0 0.0.0.255 destination 192.168.20.0 0.0.0.255
+
+vlan 10
+ traffic-filter inbound acl 3001    # ← 误配：这是二层挂载点
+```
+
+### 3.5.3 可能产生的影响
+
+三层 ACL（3000-3999）应用到上述位置后，行为因平台/版本而异，常见以下几类影响：
+
+1. **拦截范围被放大**：如果 ACL 里写了 `destination any` 这类宽泛条件，可能把同 VLAN 内部互访也拦掉——按文档语义，三层挂载点上这些流量根本不会经过 Vlanif；
+2. **华为"智能回退"机制（GNS3 实验已验证，最重要）**：在 `interface Vlanif 20` 下执行 `traffic-filter inbound acl xx` 时，如果 ACL 规则**没有指定源或目的地址**（匹配范围过大），实际过滤效果"和没有进入 Vlanif 20 一样"——部分型号上，不管你是在 Vlanif 下还是 vlan xx 下应用，效果都等同于在系统视图直接执行命令，作用范围不受应用上下文约束。也就是说，你以为挂载点帮你把过滤范围限定在了"Vlanif20 的三层流量"，实际上过滤范围是全局的。不同型号/版本在此行为上可能有差异，但都不能默认依赖；
+3. **三层 ACL 部分字段在特定位置不生效或行为未定义**：部分平台对高级 ACL 中的端口字段、分片字段支持不完整，规则可能"配置成功但不生效"，造成"看着配了、实际没拦"的假安全；
+4. **方向语义错乱**：VLAN 应用位置的 inbound/outbound 是相对 VLAN 的二层入/出，与 Vlanif 的三层入/出覆盖的报文集合不同（VLAN outbound 会匹配到泛洪的未知单播/广播等），排查时容易误判；
+5. **管理平面影响**：宽泛 deny 可能同时匹配上送 CPU 的协议报文（ARP、DHCP 等），影响 VLAN 内地址学习、DHCP 分配——症状是"上网时好时坏"，非常隐蔽。
+
+反过来，二层 ACL（4000-4999，匹配 MAC/VLAN）应用到 Vlanif 上则大概率不生效或行为未定义。
+
+### 3.5.4 正确做法
+
+- **规则必须严格指定源和目的、写全条件——这是唯一可靠的影响边界**：实验证明（见 3.5.5），不同型号上应用上下文对作用范围的约束存在差异，你不能默认指望"挂载点"帮你收窄影响面，规则本身的精确程度才是真正的防线；
+- 想控制**跨 VLAN（三层互访）**：ACL 优先应用在 **Vlanif** 或源 VLAN 对应的三层接口，或者用流策略（traffic-policy / qos policy）——并假设应用位置不提供范围保证，靠规则条件保证范围；
+- 想控制 **VLAN 内部（二层互访）**：建议用二层 ACL（MAC/VLAN 条件）或经过实验验证过的高级 ACL 行为，先小范围验证再铺开；
+- 配置后务必验证：`display traffic-filter applied-record`（H3C：`display packet-filter`）确认应用位置，并配合命中计数和实际 ping/端口测试确认实际行为——不要相信配置上下文，要相信测试结果。
+
+### 3.5.5 实验结论（GNS3 已验证）
+
+现象：**在 `interface Vlanif 20` 下执行 `traffic-filter inbound acl xx`，当 ACL 没有指定源或目的地址（范围过大）时，实际过滤效果"和没有进入 Vlanif 20 一样"——无论在 Vlanif 下还是 vlan xx 下应用，效果都等同于直接在系统视图执行命令，作用范围不受应用上下文约束。**
+
+需要说明：该行为在华为不同型号/版本上**可能存在差异**（有的型号挂载点可能确实有效），所以不能一概而论地说"华为没有挂载点"，但工程上**不能默认依赖挂载点来收窄范围**。
+
+由此得出一条统一的工程结论（无论哪个型号都成立）：
+
+- **规则严格按"全命令"来用**：每条规则必须严格指定源地址和目的地址（精确到网段或主机），应用命令也严格确认位置和方向——不允许出现"只写了源、目的用 any"甚至五元组都不全的规则。型号行为可能有差异，但"条件写全"在任何型号上都是唯一可靠的影响边界。
+
+该结论与 3.4 节防御性写法互相印证：**影响范围不由"配置在哪里"决定，而由"规则写了什么"决定。**
+
+## 3.6 其他高频踩坑清单
+
+| 问题 | 现象 | 规避方法 |
+| --- | --- | --- |
+| ACL 应用后"没生效" | 规则配了但不拦 | 确认挂载点方向（in/out）、确认平台对该 ACL 类型/字段的支持、看命中计数是否增长 |
+| 改了 ACL 不生效 | 会话型协议已建连 | TCP 会话已建立不受新 ACL 影响；ACL 修改对新连接生效 |
+| VTY ACL 把自己锁外面 | 配完 SSH 断连无法登录 | 先用 console 或已建立会话操作；VTY ACL 先在另一网段验证 |
+| route-policy 里 ACL 不匹配 | 路由没被策略命中 | 记住 deny = "不匹配该 node"；注意路由匹配时掩码应写精确前缀 |
+| NAT ACL 忘了 permit | 部分主机不出网 | 确认 source 范围与掩码 |
+| 大 ACL 性能下降 | TCAM 资源耗尽 | 合并同类条目、控制 ACL 数量、避免逐主机写规则 |
+| 规则无注释难维护 | 接手的人看不懂 | 用 description、统一命名/编号规范（如 3001-3099 给安全基线） |
+
+## 3.7 不同场景下的 ACL 规划方向
+
+最后给出一张"场景 → 规划要点"的速查表：
+
+| 场景 | 推荐 ACL 类型 | 应用位置 | 规划要点 |
+| --- | --- | --- | --- |
+| 设备管理保护（SSH/Telnet/SNMP/NTP） | 基本/标准 ACL | VTY / SNMP / NTP 模块 | 只 permit 运维网段，最小范围；独立编号段管理 |
+| 跨网段互访控制 | 高级/扩展 ACL | Vlanif 或网关接口 | 目的写精确网段/主机，禁用宽泛 any |
+| VLAN 内部隔离 | 二层 ACL 或高级 ACL | vlan xx | 先小范围实验验证平台行为再铺开 |
+| 出口边界过滤 | 高级/扩展 ACL | 出口接口 outbound | 按业务最小集放行，防御性写法 |
+| QoS 流分类 | 高级/二层 ACL | traffic classifier / class-map | 只求匹配准确，不影响转发 |
+| 路由策略 | 基本/标准 ACL | route-policy / route-map | 注意 deny=不匹配；掩码按精确前缀写 |
+| NAT | 基本/标准 ACL | nat outbound / nat source list | 范围与内网规划对齐 |
+| 时间段管控 | 高级 ACL + time-range | 接口 | absolute 与 periodic 混用时注意优先级 |
+
+# 4. 总结
+
+- ACL 有两种语义：**过滤**（permit/deny 丢放报文）与**匹配**（圈定流量/路由给其他特性用），同一条规则在不同特性下含义不同；
+- 平台默认行为差异（思科隐含 deny、华为/H3C 默认 permit）是"全通/全断"误判的根源，末尾显式兜底最稳妥；
+- 三个厂家的规则逻辑一致，差异集中在：接口过滤命令（traffic-filter / ip access-group / packet-filter）、端口关键字、时间段时间段关键字、路由策略引用方式（route-policy / route-map）、MAC 地址分隔符；
+- 防御性写法三原则：**条件写全、范围收敛、显式声明**——规则多不是负债，影响范围不明才是负债；
+- 分清三层应用位置（Vlanif）与二层应用位置（vlan xx）；华为交换机还有"智能回退"（GNS3 实验已验证）：Vlanif 下应用 traffic-filter 时，ACL 未指定源或目的（范围过大）会导致实际影响超出预期范围，且不同型号行为可能有差异——**唯一可靠的防线是规则严格按全命令来用**；
+- 配置只是开始，命中计数 + 实际测试才是 ACL 交付的验收标准。
